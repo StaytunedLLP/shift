@@ -117,8 +117,9 @@ export class WorkspaceProcess {
   createDocumentFromSource(
     sourcePath: string,
     documentPath: string,
+    selectedCorrectionIds?: readonly string[],
   ): Promise<WorkspaceDocumentState> {
-    return this.#requireShell().createFromSource(sourcePath, documentPath);
+    return this.#requireShell().createFromSource(sourcePath, documentPath, selectedCorrectionIds);
   }
 
   /** Reads canonical document identity before Open for live-session reuse. */

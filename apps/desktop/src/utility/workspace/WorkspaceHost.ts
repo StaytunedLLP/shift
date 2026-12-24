@@ -150,8 +150,14 @@ export class WorkspaceHost implements WorkspaceShell, WorkspaceSync {
     return this.#serialize(() => this.#create());
   }
 
-  createFromSource(sourcePath: string, documentPath: string): Promise<WorkspaceDocumentState> {
-    return this.#serialize(() => this.#createFromSource(sourcePath, documentPath));
+  createFromSource(
+    sourcePath: string,
+    documentPath: string,
+    selectedCorrectionIds?: readonly string[],
+  ): Promise<WorkspaceDocumentState> {
+    return this.#serialize(() =>
+      this.#createFromSource(sourcePath, documentPath, selectedCorrectionIds),
+    );
   }
 
   inspectDocument(path: string): Promise<WorkspaceDocumentIdentity> {
@@ -223,6 +229,10 @@ export class WorkspaceHost implements WorkspaceShell, WorkspaceSync {
 
   sourceBinary(): Promise<Uint8Array> {
     return this.#serialize(() => this.#bridge.source.fontSourceBinary());
+  }
+
+  inspectCompiledFont(path: string): Promise<string> {
+    return this.#serialize(() => this.#bridge.source.inspectCompiledFont(path));
   }
 
   sourceGlyph(glyphId: GlyphId): Promise<readonly GlyphSnapshot[]> {
@@ -712,7 +722,11 @@ export class WorkspaceHost implements WorkspaceShell, WorkspaceSync {
     return this.#emitDocumentChanged();
   }
 
-  #createFromSource(sourcePath: string, documentPath: string): WorkspaceDocumentState {
+  #createFromSource(
+    sourcePath: string,
+    documentPath: string,
+    selectedCorrectionIds?: readonly string[],
+  ): WorkspaceDocumentState {
     if (this.#state.kind !== "closed") {
       throw new Error("a preview or document is already open");
     }
@@ -721,6 +735,11 @@ export class WorkspaceHost implements WorkspaceShell, WorkspaceSync {
 
     try {
       this.#bridge.workspace.openWorkspace(sourcePath, allocation.storePath);
+      if (selectedCorrectionIds && selectedCorrectionIds.length > 0) {
+        this.#bridge.workspace.applyCompiledImportCorrections(sourcePath, [
+          ...selectedCorrectionIds,
+        ]);
+      }
       this.#bridge.workspace.setWorkspaceId(allocation.workspaceId);
       this.#state = {
         kind: "document",

@@ -70,7 +70,9 @@ impl OpenedFont {
     /// Returns exhaustive authored conversion only for product-convertible sources.
     pub fn importer(&self) -> Option<&dyn FontImporter> {
         match self {
-            Self::OpenType(_) => None,
+            Self::OpenType(font) => font
+                .is_static_editable()
+                .then_some(font as &dyn FontImporter),
             Self::Ufo(font) => Some(font),
             Self::Designspace(font) => Some(font),
             Self::Glyphs(font) => Some(font),

@@ -43,6 +43,15 @@ pub use font_source::{
     variable_glyph_inputs,
 };
 pub use format::FontFormat;
+pub use formats::opentype::{
+    COMPONENT_TRANSFORM_TOLERANCE, CompatibilityItem, CompatibilityStatus, CompiledFontFormat,
+    CompiledFontIdentity, CompiledFontInspection, CompiledImportDiagnostic, ComponentIssue,
+    ComponentIssueKind, ComponentSummary, CorrectionAuditEntry, CorrectionAuditTrail,
+    CorrectionCategory, DetectedAxis, DetectedInstance, DiagnosticCategory, DiagnosticSeverity,
+    ImportCorrection, OutlineFlavor, TableInventory, inspect_compiled_font,
+    inspect_compiled_font_bytes, intents_for_selected_corrections,
+    plan_compiled_import_corrections, safe_correction_ids,
+};
 pub use glyph_category::GlyphCategories;
 #[cfg(test)]
 pub(crate) use glyph_category::record_categories;

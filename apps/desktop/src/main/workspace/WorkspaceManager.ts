@@ -75,13 +75,14 @@ export class WorkspaceManager {
   async createDocumentFromPreview(
     sourcePath: string,
     documentPath: string,
+    selectedCorrectionIds?: readonly string[],
   ): Promise<FontSessionHost> {
     if (!isConvertiblePreviewPath(sourcePath)) {
       throw new Error(`Preview source cannot become a Shift document: ${sourcePath}`);
     }
 
     return this.#createSession((workspaceProcess) =>
-      workspaceProcess.createDocumentFromSource(sourcePath, documentPath),
+      workspaceProcess.createDocumentFromSource(sourcePath, documentPath, selectedCorrectionIds),
     );
   }
 

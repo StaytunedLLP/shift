@@ -6,7 +6,9 @@ use std::{
 };
 
 use shift_backends::{
-    FontExportRequest, FontExportResult, FontExporter, ImportBatchLimit, font_loader::FontLoader,
+    CompiledFontInspection, CorrectionAuditTrail, FontExportRequest, FontExportResult,
+    FontExporter, ImportBatchLimit, ImportCorrection, font_loader::FontLoader,
+    intents_for_selected_corrections, plan_compiled_import_corrections,
 };
 use shift_engine::scene::{Scene, SceneError};
 use shift_engine::{
@@ -330,6 +332,61 @@ impl FontWorkspace {
 
         self.ledger.push(label, outcome.changes.clone());
         Ok(outcome)
+    }
+
+    /// Plans explicit auto-corrections for a compiled font imported into this
+    /// workspace, without mutating the workspace.
+    ///
+    /// Loads all glyph layers from the workspace store so [`shift_font::Font::check`]
+    /// inspects every contour and component.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkspaceError::Store`] or [`WorkspaceError::Font`] when glyph
+    /// layers cannot be loaded from the store.
+    pub fn plan_compiled_import_corrections(
+        &mut self,
+        inspection: &CompiledFontInspection,
+    ) -> Result<Vec<ImportCorrection>, WorkspaceError> {
+        let all_layer_ids: Vec<LayerId> = self
+            .session
+            .font()
+            .glyphs()
+            .flat_map(|glyph| glyph.layers().keys().copied())
+            .collect();
+        self.session
+            .load_layers(&mut StoreLayers(&self.store), all_layer_ids)
+            .map_err(WorkspaceError::from_load)?;
+        Ok(plan_compiled_import_corrections(
+            self.session.font(),
+            inspection,
+        ))
+    }
+
+    /// Applies the user-selected compiled-font import corrections in a single
+    /// atomic, undoable workspace transaction.
+    ///
+    /// Passing an empty `selected_ids` slice performs zero mutations and leaves
+    /// the undo ledger untouched while still returning the complete audit trail.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkspaceError`] when layers cannot be loaded or an intent fails
+    /// to apply.
+    pub fn apply_compiled_import_corrections(
+        &mut self,
+        inspection: &CompiledFontInspection,
+        selected_ids: &[String],
+    ) -> Result<CorrectionAuditTrail, WorkspaceError> {
+        let plan = self.plan_compiled_import_corrections(inspection)?;
+        let (intents, audit) = intents_for_selected_corrections(&plan, selected_ids);
+        if !intents.is_empty() {
+            self.apply(
+                &FontIntentSet { intents },
+                Some("Apply compiled font import corrections".to_string()),
+            )?;
+        }
+        Ok(audit)
     }
 
     /// Persists a document change set another process sent compacted: its

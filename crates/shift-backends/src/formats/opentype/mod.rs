@@ -1,5 +1,7 @@
+pub mod corrections;
 mod geometry;
 mod inputs;
+pub mod inspect;
 mod metrics;
 mod preview;
 mod reader;
@@ -7,11 +9,21 @@ mod source;
 mod tables;
 mod variable;
 
+pub use corrections::{
+    CorrectionAuditEntry, CorrectionAuditTrail, CorrectionCategory, ImportCorrection,
+    intents_for_selected_corrections, plan_compiled_import_corrections, safe_correction_ids,
+};
 pub use inputs::build_binary_atlas_page;
+pub use inspect::{
+    COMPONENT_TRANSFORM_TOLERANCE, CompatibilityItem, CompatibilityStatus, CompiledFontFormat,
+    CompiledFontIdentity, CompiledFontInspection, CompiledImportDiagnostic, ComponentIssue,
+    ComponentIssueKind, ComponentSummary, DetectedAxis, DetectedInstance, DiagnosticCategory,
+    DiagnosticSeverity, OutlineFlavor, TableInventory, inspect_compiled_font,
+    inspect_compiled_font_bytes,
+};
 pub use preview::DrawnGlyph;
 pub use source::OpenTypeFont;
 
-use crate::ImportReport;
 use crate::errors::{FormatBackendError, FormatBackendResult};
 use crate::font_loader::FontAdaptor;
 use crate::import::PreparedImport;
@@ -38,8 +50,8 @@ impl FontAdaptor for BytesFontAdaptor {
     }
 
     fn stream(&self, path: &str) -> FormatBackendResult<Option<PreparedImport>> {
-        let (header, stream) = reader::stream_font_file(path)?;
-        Ok(Some((header, Box::new(stream), ImportReport::default())))
+        let (header, stream, report) = reader::stream_font_file_with_report(path)?;
+        Ok(Some((header, Box::new(stream), report)))
     }
 }
 

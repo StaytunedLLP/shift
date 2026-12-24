@@ -83,3 +83,86 @@ fn refuses_to_overwrite_or_write_a_non_shift_path() {
     assert_eq!(std::fs::read(&existing).unwrap(), b"keep");
     assert!(!wrong_extension.status.success());
 }
+
+#[test]
+fn inspects_static_and_variable_compiled_fonts_via_cli() {
+    let static_ttf = format!("{FONTS}/mutatorsans/MutatorSans.ttf");
+    let inter_var = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../packages/editor/src/ui/assets/fonts/Inter-VariableFont.ttf"
+    );
+
+    let inspect_static = shift(&["import", &static_ttf, "--inspect", "--json"]);
+    assert!(
+        inspect_static.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inspect_static.stderr)
+    );
+    let static_json: serde_json::Value = serde_json::from_slice(&inspect_static.stdout).unwrap();
+    assert_eq!(static_json["inspection"]["format"], "staticTtf");
+    assert_eq!(static_json["inspection"]["canImportEditable"], true);
+    assert!(static_json["inspection"]["compatibility"].is_array());
+
+    let inspect_var = shift(&["import", inter_var, "--inspect", "--json"]);
+    assert!(
+        inspect_var.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inspect_var.stderr)
+    );
+    let var_json: serde_json::Value = serde_json::from_slice(&inspect_var.stdout).unwrap();
+    assert_eq!(var_json["inspection"]["format"], "variableTtf");
+    assert_eq!(var_json["inspection"]["canImportEditable"], false);
+    assert!(var_json["inspection"]["blockingReason"].is_string());
+}
+
+#[test]
+fn imports_static_ttf_and_otf_via_cli_and_refuses_variable_ttf() {
+    let temp = tempfile::tempdir().unwrap();
+    let ttf_out = temp.path().join("MutatorSans-ttf.shift");
+    let otf_out = temp.path().join("MutatorSans-otf.shift");
+    let var_out = temp.path().join("Inter.shift");
+
+    let static_ttf = format!("{FONTS}/mutatorsans/MutatorSans.ttf");
+    let static_otf = format!("{FONTS}/mutatorsans/MutatorSans.otf");
+    let inter_var = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../packages/editor/src/ui/assets/fonts/Inter-VariableFont.ttf"
+    );
+
+    let ttf_res = shift(&[
+        "import",
+        &static_ttf,
+        "-o",
+        ttf_out.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        ttf_res.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ttf_res.stderr)
+    );
+    assert!(ttf_out.is_file());
+    let ttf_json: serde_json::Value = serde_json::from_slice(&ttf_res.stdout).unwrap();
+    assert_eq!(ttf_json["inspection"]["format"], "staticTtf");
+    assert_eq!(ttf_json["correctionAudit"]["appliedCount"], 0);
+
+    let otf_res = shift(&[
+        "import",
+        &static_otf,
+        "-o",
+        otf_out.to_str().unwrap(),
+        "--apply-safe-corrections",
+        "--json",
+    ]);
+    assert!(
+        otf_res.status.success(),
+        "{}",
+        String::from_utf8_lossy(&otf_res.stderr)
+    );
+    assert!(otf_out.is_file());
+
+    // Variable TTF must be refused for editable import and must not create an output file
+    let var_res = shift(&["import", inter_var, "-o", var_out.to_str().unwrap()]);
+    assert!(!var_res.status.success());
+    assert!(!var_out.exists());
+}

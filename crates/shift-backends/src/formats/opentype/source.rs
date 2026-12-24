@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -8,10 +9,11 @@ use skrifa::string::StringId;
 use skrifa::{FontRef, MetadataProvider};
 
 use super::localized_string;
+use crate::errors::{BackendError, BackendResult, FormatBackendError};
 use crate::font_source::{
-    FontDirectory, FontReadError, FontSource, GlyphIndex, ProjectedGlyph, malformed,
+    FontDirectory, FontImporter, FontReadError, FontSource, GlyphIndex, ProjectedGlyph, malformed,
 };
-use crate::{FontFormat, distinct_named_instances};
+use crate::{FontFormat, FontImport, distinct_named_instances};
 use shift_font::{
     Axis, AxisMapping, AxisMappingPoint, DesignLocation, ExternalLocation, Font as ShiftFont,
     Location, NamedInstance, StandardMetrics,
@@ -24,6 +26,8 @@ pub struct OpenTypeFont {
     pub(super) directory: FontDirectory,
     pub(super) header: ShiftFont,
     pub(super) avar_version: Option<MajorMinor>,
+    pub(super) has_cff2: bool,
+    pub(super) duplicate_glyph_name_count: usize,
 }
 
 impl OpenTypeFont {
@@ -42,18 +46,35 @@ impl OpenTypeFont {
             .into();
         let font = FontRef::new(bytes.as_ref())
             .map_err(|error| malformed(path, format!("failed to parse font: {error}")))?;
-        let (directory, header, avar_version) = binary_directory(path, &font)?;
+        let has_cff2 = font.cff2().is_ok();
+        let (directory, header, avar_version, duplicate_glyph_name_count) =
+            binary_directory(path, &font)?;
         Ok(Self {
             path: path.to_path_buf(),
             bytes,
             directory,
             header,
             avar_version,
+            has_cff2,
+            duplicate_glyph_name_count,
         })
     }
 
     pub(crate) fn bytes(&self) -> &Arc<[u8]> {
         &self.bytes
+    }
+
+    /// Returns `true` when this compiled font declares variation axes (`fvar`).
+    #[must_use]
+    pub fn is_variable(&self) -> bool {
+        !self.header.axes().is_empty()
+    }
+
+    /// Returns `true` when this compiled font is a static TTF or static OTF
+    /// supported for editable import into a Shift project.
+    #[must_use]
+    pub fn is_static_editable(&self) -> bool {
+        !self.is_variable() && !self.has_cff2
     }
 }
 
@@ -67,11 +88,37 @@ impl FontSource for OpenTypeFont {
     }
 }
 
+impl FontImporter for OpenTypeFont {
+    fn begin_import(&self) -> BackendResult<FontImport> {
+        if !self.is_static_editable() {
+            return Err(BackendError::load(
+                self.directory.format,
+                self.path.clone(),
+                FormatBackendError::Binary(
+                    "variable compiled fonts are view-only and cannot be imported as editable Shift projects yet"
+                        .into(),
+                ),
+            ));
+        }
+        let (header, stream, report) =
+            super::reader::stream_open_type_font(self).map_err(|source| {
+                BackendError::load(self.directory.format, self.path.clone(), source)
+            })?;
+        Ok(FontImport::new(
+            header,
+            Box::new(stream),
+            report,
+            self.directory.format,
+            self.path.clone(),
+        ))
+    }
+}
+
 fn binary_directory(
     path: &Path,
     font: &FontRef<'_>,
-) -> Result<(FontDirectory, ShiftFont, Option<MajorMinor>), FontReadError> {
-    let format = format_for_path(path)?;
+) -> Result<(FontDirectory, ShiftFont, Option<MajorMinor>, usize), FontReadError> {
+    let format = format_from_font_ref(path, font)?;
     font.hmtx()
         .map_err(|error| malformed(path, format!("failed to read hmtx table: {error}")))?;
     let glyph_count = font
@@ -85,17 +132,23 @@ fn binary_directory(
         }
     }
     let names = font.glyph_names();
+    let mut seen_names = BTreeSet::new();
+    let mut duplicate_glyph_name_count = 0usize;
     let glyphs = unicodes
         .into_iter()
         .enumerate()
         .map(|(index, unicodes)| {
             let raw_id = GlyphId::new(u32::try_from(index)?);
-            Ok((
-                names
-                    .get(raw_id)
-                    .map_or_else(|| format!("gid{index}"), |name| name.to_string()),
-                unicodes.into_boxed_slice(),
-            ))
+            let raw_name = names
+                .get(raw_id)
+                .map_or_else(|| format!("gid{index}"), |name| name.to_string());
+            let unique_name = disambiguate_glyph_name(
+                raw_name,
+                index,
+                &mut seen_names,
+                &mut duplicate_glyph_name_count,
+            );
+            Ok((unique_name, unicodes.into_boxed_slice()))
         })
         .collect::<Result<Vec<_>, FontReadError>>()?;
     let metrics = font.metrics(Size::unscaled(), LocationRef::default());
@@ -106,8 +159,7 @@ fn binary_directory(
         .or_else(|| localized_string(font, StringId::FAMILY_NAME));
     let style_name = localized_string(font, StringId::SUBFAMILY_NAME);
     let mut header = ShiftFont::new();
-    header.metadata_mut().family_name = family_name;
-    header.metadata_mut().style_name = style_name.clone();
+    populate_header_metadata(font, &mut header, family_name, style_name.clone());
     header.metrics_mut().units_per_em = metrics.units_per_em as f64;
 
     let default_source_id = header
@@ -130,6 +182,12 @@ fn binary_directory(
         .expect("new font should contain its default source");
     default_source.set_name(style_name.unwrap_or_else(|| "Default".to_string()));
     default_source.set_line_gap(Some(metrics.leading as f64));
+    if let Ok(post) = font.post() {
+        default_source.set_italic_angle(Some(f64::from(post.italic_angle().to_f32())));
+        default_source.set_underline_position(Some(f64::from(post.underline_position().to_i16())));
+        default_source
+            .set_underline_thickness(Some(f64::from(post.underline_thickness().to_i16())));
+    }
 
     let mut axis_ids = Vec::new();
     let mut default_location = DesignLocation::new();
@@ -255,10 +313,74 @@ fn binary_directory(
         .map_err(|error| malformed(path, error.to_string()))?;
 
     let (directory, _) = FontDirectory::from_font(format, &header, glyphs)?;
-    Ok((directory, header, avar_version))
+    Ok((directory, header, avar_version, duplicate_glyph_name_count))
 }
 
-fn format_for_path(path: &Path) -> Result<FontFormat, FontReadError> {
+fn disambiguate_glyph_name(
+    raw_name: String,
+    index: usize,
+    seen_names: &mut BTreeSet<String>,
+    duplicate_count: &mut usize,
+) -> String {
+    if seen_names.insert(raw_name.clone()) {
+        return raw_name;
+    }
+    *duplicate_count += 1;
+    let base = format!("{raw_name}.gid{index}");
+    if seen_names.insert(base.clone()) {
+        return base;
+    }
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{base}_{suffix}");
+        if seen_names.insert(candidate.clone()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+fn populate_header_metadata(
+    font: &FontRef<'_>,
+    header: &mut ShiftFont,
+    family_name: Option<String>,
+    style_name: Option<String>,
+) {
+    let meta = header.metadata_mut();
+    meta.family_name = family_name;
+    meta.style_name = style_name;
+    meta.copyright = localized_string(font, StringId::COPYRIGHT_NOTICE);
+    meta.trademark = localized_string(font, StringId::TRADEMARK);
+    meta.designer = localized_string(font, StringId::DESIGNER);
+    meta.designer_url = localized_string(font, StringId::DESIGNER_URL);
+    meta.manufacturer = localized_string(font, StringId::MANUFACTURER);
+    meta.manufacturer_url = localized_string(font, StringId::VENDOR_URL);
+    meta.license = localized_string(font, StringId::LICENSE_DESCRIPTION);
+    meta.license_url = localized_string(font, StringId::LICENSE_URL);
+    meta.description = localized_string(font, StringId::DESCRIPTION);
+    if let Ok(head) = font.head() {
+        let rev = head.font_revision().to_f32();
+        let (major, minor) = parse_version_numbers(rev);
+        meta.version_major = Some(major);
+        meta.version_minor = Some(minor);
+    }
+}
+
+fn parse_version_numbers(rev: f32) -> (i32, i32) {
+    #[allow(clippy::cast_possible_truncation)]
+    let major = rev.trunc() as i32;
+    #[allow(clippy::cast_possible_truncation)]
+    let minor = ((rev - rev.trunc()).abs() * 1000.0).round() as i32;
+    (major, minor)
+}
+
+fn format_from_font_ref(path: &Path, font: &FontRef<'_>) -> Result<FontFormat, FontReadError> {
+    if font.glyf().is_ok() {
+        return Ok(FontFormat::Ttf);
+    }
+    if font.cff().is_ok() || font.cff2().is_ok() {
+        return Ok(FontFormat::Otf);
+    }
     match FontFormat::of_path(path) {
         Some(format @ (FontFormat::Ttf | FontFormat::Otf)) => Ok(format),
         _ => Err(FontReadError::UnsupportedFormat {

@@ -1,21 +1,40 @@
+use std::collections::{BTreeSet, HashMap};
 use std::{path::Path, sync::Arc};
 
 use crate::{
+    ImportLoss, ImportLossKind, ImportReport, SourceIds,
     errors::{FormatBackendError, FormatBackendResult},
     font_source::{FontSource, OpenTypeFont, inferred_smooth_point_indices},
     import::{GlyphDirectoryEntry, GlyphStream, ImportBatchLimit, collect_streamed_font},
+    kerning_import::{KerningImport, NamedKerningSide},
 };
 use rayon::prelude::*;
 use shift_font::{
-    Contour, ContourId, Font, Glyph, GlyphId as ShiftGlyphId, GlyphLayer, GlyphName, LayerId,
-    PointId, PointType, SourceId,
+    Component, ComponentId, Contour, ContourId, DecomposedTransform, Font, Glyph,
+    GlyphId as ShiftGlyphId, GlyphLayer, GlyphName, LayerId, PointId, PointType, SourceId,
+    Transform,
 };
 use skrifa::{
     FontRef, MetadataProvider,
     outline::{DrawSettings, OutlineGlyphCollection, OutlinePen},
     prelude::{LocationRef, Size},
-    raw::{TableProvider, tables::hmtx::Hmtx, types::GlyphId},
+    raw::{
+        TableProvider,
+        tables::{
+            glyf::{
+                Anchor as GlyfAnchor, CompositeGlyphFlags, Glyf, Glyph as GlyfGlyph, PointFlags,
+            },
+            hmtx::Hmtx,
+            kern::SubtableKind,
+            loca::Loca,
+            vmtx::Vmtx,
+        },
+        types::{GlyphId, Point as RawPoint},
+    },
 };
+
+use super::inspect::{ComponentIssueKind, inspect_compiled_font_bytes};
+use super::variable::{approximate_hypot, component_transform};
 
 pub(super) fn read_font_file(path: &str) -> FormatBackendResult<Font> {
     let (header, mut stream) = stream_font_file(path)?;
@@ -176,22 +195,33 @@ struct BinaryGlyphRecord {
 }
 
 pub(crate) struct BinaryGlyphStream {
-    font: Arc<OpenTypeFont>,
+    bytes: Arc<[u8]>,
     source_id: SourceId,
     glyphs: Vec<BinaryGlyphRecord>,
     next_glyph: usize,
 }
 
 pub(crate) fn stream_font_file(path: &str) -> FormatBackendResult<(Font, BinaryGlyphStream)> {
-    let retained = Arc::new(
-        OpenTypeFont::open(Path::new(path))
-            .map_err(|error| FormatBackendError::Binary(error.to_string()))?,
-    );
-    let header = retained.header.clone();
+    let (header, stream, _report) = stream_font_file_with_report(path)?;
+    Ok((header, stream))
+}
+
+pub(crate) fn stream_font_file_with_report(
+    path: &str,
+) -> FormatBackendResult<(Font, BinaryGlyphStream, ImportReport)> {
+    let retained = OpenTypeFont::open(Path::new(path))
+        .map_err(|error| FormatBackendError::Binary(error.to_string()))?;
+    stream_open_type_font(&retained)
+}
+
+pub(crate) fn stream_open_type_font(
+    retained: &OpenTypeFont,
+) -> FormatBackendResult<(Font, BinaryGlyphStream, ImportReport)> {
+    let mut header = retained.header.clone();
     let source_id = header.default_source_id().ok_or_else(|| {
         FormatBackendError::Binary("binary font header is missing its default source".into())
     })?;
-    let glyphs = retained
+    let glyphs: Vec<BinaryGlyphRecord> = retained
         .directory()
         .glyphs
         .iter()
@@ -206,15 +236,148 @@ pub(crate) fn stream_font_file(path: &str) -> FormatBackendResult<(Font, BinaryG
         })
         .collect();
 
+    let mut report = build_import_report(retained);
+    import_legacy_kern(retained, source_id, &glyphs, &mut header, &mut report);
+
     Ok((
         header,
         BinaryGlyphStream {
-            font: retained,
+            bytes: Arc::clone(retained.bytes()),
             source_id,
             glyphs,
             next_glyph: 0,
         },
+        report,
     ))
+}
+
+fn build_import_report(retained: &OpenTypeFont) -> ImportReport {
+    let mut report = ImportReport::default();
+    let inspection = inspect_compiled_font_bytes(retained.bytes(), &retained.path);
+
+    if retained.duplicate_glyph_name_count > 0 {
+        report.losses.push(ImportLoss {
+            kind: ImportLossKind::Converted,
+            message: format!(
+                "{} duplicate glyph name(s) were disambiguated with `.gidN` suffixes.",
+                retained.duplicate_glyph_name_count
+            ),
+        });
+    }
+    if !inspection.tables.layout_tables.is_empty() {
+        report.losses.push(ImportLoss {
+            kind: ImportLossKind::Omitted,
+            message: format!(
+                "OpenType layout tables ({}) are not decompiled into editable FEA.",
+                inspection.tables.layout_tables.join(", ")
+            ),
+        });
+    }
+    if !inspection.tables.hinting_tables.is_empty() || inspection.tables.hinted_glyph_count > 0 {
+        report.losses.push(ImportLoss {
+            kind: ImportLossKind::Omitted,
+            message: format!(
+                "Hinting instructions ({} hinted glyph(s)) are omitted during outline import.",
+                inspection.tables.hinted_glyph_count
+            ),
+        });
+    }
+    if !inspection.tables.color_tables.is_empty() {
+        report.losses.push(ImportLoss {
+            kind: ImportLossKind::Omitted,
+            message: format!(
+                "Color font tables ({}) are not imported.",
+                inspection.tables.color_tables.join(", ")
+            ),
+        });
+    }
+    if inspection.components.invalid_ref_count > 0 {
+        report.losses.push(ImportLoss {
+            kind: ImportLossKind::Omitted,
+            message: format!(
+                "{} composite component reference(s) targeted out-of-range glyph IDs and were omitted.",
+                inspection.components.invalid_ref_count
+            ),
+        });
+    }
+    if inspection.components.point_matched_component_count > 0 {
+        report.losses.push(ImportLoss {
+            kind: ImportLossKind::Converted,
+            message: format!(
+                "{} point-matched TrueType component anchor(s) were resolved into static (x, y) translations.",
+                inspection.components.point_matched_component_count
+            ),
+        });
+    }
+    let approx_count = inspection
+        .components
+        .issues
+        .iter()
+        .filter(|issue| {
+            matches!(
+                issue.kind,
+                ComponentIssueKind::ApproximateTransform | ComponentIssueKind::SingularTransform
+            )
+        })
+        .count();
+    if approx_count > 0 {
+        report.losses.push(ImportLoss {
+            kind: ImportLossKind::Approximated,
+            message: format!(
+                "{approx_count} component transform(s) could not be decomposed losslessly into Shift's affine decomposition."
+            ),
+        });
+    }
+
+    report
+}
+
+fn import_legacy_kern(
+    retained: &OpenTypeFont,
+    source_id: SourceId,
+    glyphs: &[BinaryGlyphRecord],
+    header: &mut Font,
+    report: &mut ImportReport,
+) {
+    let Ok(font) = FontRef::new(retained.bytes()) else {
+        return;
+    };
+    let Ok(kern) = font.kern() else {
+        return;
+    };
+    let glyph_ids: HashMap<String, ShiftGlyphId> = glyphs
+        .iter()
+        .map(|record| (record.name.as_str().to_string(), record.shift_id))
+        .collect();
+    let source_ids = SourceIds::for_path(&retained.path);
+    let mut import = KerningImport::new(&glyph_ids, &source_ids);
+    let mut imported_any = false;
+
+    for subtable in kern.subtables().flatten() {
+        if !subtable.is_horizontal() || subtable.is_cross_stream() {
+            continue;
+        }
+        if let Ok(SubtableKind::Format0(format0)) = subtable.kind() {
+            for pair in format0.pairs() {
+                let left = pair.left().to_u16() as usize;
+                let right = pair.right().to_u16() as usize;
+                let value = f64::from(pair.value());
+                if let (Some(left_rec), Some(right_rec)) = (glyphs.get(left), glyphs.get(right)) {
+                    import.add_pair(
+                        source_id,
+                        NamedKerningSide::Glyph(left_rec.name.as_str()),
+                        NamedKerningSide::Glyph(right_rec.name.as_str()),
+                        value,
+                    );
+                    imported_any = true;
+                }
+            }
+        }
+    }
+
+    if imported_any {
+        *header.kerning_mut() = import.finish(report);
+    }
 }
 
 impl GlyphStream for BinaryGlyphStream {
@@ -242,17 +405,30 @@ impl GlyphStream for BinaryGlyphStream {
             .next_glyph
             .saturating_add(batch_glyphs)
             .min(self.glyphs.len());
-        let font = FontRef::new(self.font.bytes()).map_err(|error| {
+        let font = FontRef::new(self.bytes.as_ref()).map_err(|error| {
             FormatBackendError::Binary(format!("failed to reopen retained font: {error}"))
         })?;
         let hmtx = font.hmtx().map_err(|error| {
             FormatBackendError::Binary(format!("failed to read hmtx table: {error}"))
         })?;
+        let vmtx = font.vmtx().ok();
+        let glyf_tables = font.loca(None).ok().zip(font.glyf().ok());
         let outlines = font.outline_glyphs();
-        let source_id = &self.source_id;
+        let source_id = self.source_id;
+        let all_glyphs = &self.glyphs;
         let glyphs = self.glyphs[self.next_glyph..end]
             .par_iter()
-            .map(|record| glyph_from_skrifa(&hmtx, &outlines, *source_id, record))
+            .map(|record| {
+                glyph_from_skrifa(
+                    &hmtx,
+                    vmtx.as_ref(),
+                    glyf_tables.as_ref(),
+                    &outlines,
+                    all_glyphs,
+                    source_id,
+                    record,
+                )
+            })
             .collect::<FormatBackendResult<Vec<_>>>()?;
         self.next_glyph = end;
         Ok(glyphs)
@@ -261,7 +437,10 @@ impl GlyphStream for BinaryGlyphStream {
 
 fn glyph_from_skrifa(
     hmtx: &Hmtx<'_>,
+    vmtx: Option<&Vmtx<'_>>,
+    glyf_tables: Option<&(Loca<'_>, Glyf<'_>)>,
     outlines: &OutlineGlyphCollection<'_>,
+    all_glyphs: &[BinaryGlyphRecord],
     source_id: SourceId,
     record: &BinaryGlyphRecord,
 ) -> FormatBackendResult<Glyph> {
@@ -271,16 +450,60 @@ fn glyph_from_skrifa(
     let mut layer = GlyphLayer::with_width(
         LayerId::from_raw(format!("binary{}", record.raw_id.to_u32())),
         source_id,
-        advance_width as f64,
+        f64::from(advance_width),
     );
+    if let Some(vmtx) = vmtx
+        && let Some(advance_height) = vmtx.advance(record.raw_id)
+    {
+        layer.set_height(Some(f64::from(advance_height)));
+    }
 
-    if let Some(outline) = outlines.get(record.raw_id) {
+    if let Some((loca, glyf)) = glyf_tables {
+        match loca.get_glyf(record.raw_id, glyf) {
+            Ok(Some(GlyfGlyph::Composite(composite))) => {
+                import_composite_components(
+                    &composite,
+                    loca,
+                    glyf,
+                    all_glyphs,
+                    record.raw_id,
+                    &mut layer,
+                );
+            }
+            Ok(Some(GlyfGlyph::Simple(_))) => {
+                draw_outline_into_layer(outlines, record.raw_id, &mut layer)?;
+            }
+            Ok(None) => {
+                // Empty/whitespace glyph: keep empty layer with its advance width.
+            }
+            Err(error) => {
+                return Err(FormatBackendError::Binary(format!(
+                    "failed to read glyf entry for glyph {}: {error}",
+                    record.raw_id
+                )));
+            }
+        }
+    } else {
+        draw_outline_into_layer(outlines, record.raw_id, &mut layer)?;
+    }
+
+    let mut glyph = Glyph::with_id(record.shift_id, record.name.clone());
+    glyph.set_unicodes(record.unicodes.clone());
+    glyph.set_layer(layer);
+    Ok(glyph)
+}
+
+fn draw_outline_into_layer(
+    outlines: &OutlineGlyphCollection<'_>,
+    raw_id: GlyphId,
+    layer: &mut GlyphLayer,
+) -> FormatBackendResult<()> {
+    if let Some(outline) = outlines.get(raw_id) {
         let settings = DrawSettings::unhinted(Size::unscaled(), LocationRef::default());
-        let mut pen = ShiftPen::new(record.raw_id);
+        let mut pen = ShiftPen::new(raw_id);
         outline.draw(settings, &mut pen).map_err(|error| {
             FormatBackendError::Binary(format!(
-                "failed to draw outline for glyph {}: {error}",
-                record.raw_id
+                "failed to draw outline for glyph {raw_id}: {error}"
             ))
         })?;
         let mut contours = pen.contours();
@@ -289,11 +512,256 @@ fn glyph_from_skrifa(
             layer.add_contour(contour);
         }
     }
+    Ok(())
+}
 
-    let mut glyph = Glyph::with_id(record.shift_id, record.name.clone());
-    glyph.set_unicodes(record.unicodes.clone());
-    glyph.set_layer(layer);
-    Ok(glyph)
+fn import_composite_components(
+    composite: &skrifa::raw::tables::glyf::CompositeGlyph<'_>,
+    loca: &Loca<'_>,
+    glyf: &Glyf<'_>,
+    all_glyphs: &[BinaryGlyphRecord],
+    parent_gid: GlyphId,
+    layer: &mut GlyphLayer,
+) {
+    let mut accumulated_points: Option<Vec<(f64, f64)>> = None;
+
+    for (component_index, component) in composite.components().enumerate() {
+        let base_index = component.glyph.to_u32() as usize;
+        let Some(base_record) = all_glyphs.get(base_index) else {
+            // Invalid out-of-range GID is already recorded in ImportReport & inspection.
+            continue;
+        };
+
+        let linear = component_transform(&component);
+        let (dx, dy) = match component.anchor {
+            GlyfAnchor::Offset { x, y } => {
+                let mut tx = f64::from(x);
+                let mut ty = f64::from(y);
+                if component
+                    .flags
+                    .contains(CompositeGlyphFlags::SCALED_COMPONENT_OFFSET)
+                    && !component
+                        .flags
+                        .contains(CompositeGlyphFlags::UNSCALED_COMPONENT_OFFSET)
+                {
+                    tx *= approximate_hypot(linear.xx, linear.xy);
+                    ty *= approximate_hypot(linear.yy, linear.yx);
+                }
+                (tx, ty)
+            }
+            GlyfAnchor::Point {
+                base: base_pt_idx,
+                component: comp_pt_idx,
+            } => {
+                let acc = accumulated_points.get_or_insert_with(|| {
+                    collect_composite_points_prefix(
+                        composite,
+                        component_index,
+                        loca,
+                        glyf,
+                        parent_gid,
+                    )
+                });
+                let mut visited = BTreeSet::new();
+                visited.insert(parent_gid.to_u32());
+                let child_points = collect_glyf_points(component.glyph, loca, glyf, &mut visited);
+                let base_pt = acc.get(base_pt_idx as usize).copied();
+                let comp_pt = child_points
+                    .get(comp_pt_idx as usize)
+                    .copied()
+                    .map(|(px, py)| apply_linear(linear, px, py));
+                match (base_pt, comp_pt) {
+                    (Some((bx, by)), Some((cx, cy))) => (bx - cx, by - cy),
+                    _ => (0.0, 0.0),
+                }
+            }
+        };
+
+        let transform = Transform {
+            xx: linear.xx,
+            xy: linear.xy,
+            yx: linear.yx,
+            yy: linear.yy,
+            dx,
+            dy,
+        };
+        if let Some(acc) = &mut accumulated_points {
+            let mut visited = BTreeSet::new();
+            visited.insert(parent_gid.to_u32());
+            let child_points = collect_glyf_points(component.glyph, loca, glyf, &mut visited);
+            acc.extend(
+                child_points
+                    .into_iter()
+                    .map(|(px, py)| apply_affine(transform, px, py)),
+            );
+        }
+
+        let comp_id =
+            ComponentId::from_raw(format!("b{:x}_c{:x}", parent_gid.to_u32(), component_index));
+        let shift_component = Component::with_id(
+            comp_id,
+            base_record.shift_id,
+            base_record.name.clone(),
+            DecomposedTransform::from_matrix(&transform),
+        );
+        layer.add_component(shift_component);
+    }
+}
+
+fn collect_composite_points_prefix(
+    composite: &skrifa::raw::tables::glyf::CompositeGlyph<'_>,
+    limit_index: usize,
+    loca: &Loca<'_>,
+    glyf: &Glyf<'_>,
+    parent_gid: GlyphId,
+) -> Vec<(f64, f64)> {
+    let mut points = Vec::new();
+    for component in composite.components().take(limit_index) {
+        let linear = component_transform(&component);
+        let mut visited = BTreeSet::new();
+        visited.insert(parent_gid.to_u32());
+        let child_points = collect_glyf_points(component.glyph, loca, glyf, &mut visited);
+        let (dx, dy) = match component.anchor {
+            GlyfAnchor::Offset { x, y } => {
+                let mut tx = f64::from(x);
+                let mut ty = f64::from(y);
+                if component
+                    .flags
+                    .contains(CompositeGlyphFlags::SCALED_COMPONENT_OFFSET)
+                    && !component
+                        .flags
+                        .contains(CompositeGlyphFlags::UNSCALED_COMPONENT_OFFSET)
+                {
+                    tx *= approximate_hypot(linear.xx, linear.xy);
+                    ty *= approximate_hypot(linear.yy, linear.yx);
+                }
+                (tx, ty)
+            }
+            GlyfAnchor::Point {
+                base: base_pt_idx,
+                component: comp_pt_idx,
+            } => {
+                let base_pt = points.get(base_pt_idx as usize).copied();
+                let comp_pt = child_points
+                    .get(comp_pt_idx as usize)
+                    .copied()
+                    .map(|(px, py)| apply_linear(linear, px, py));
+                match (base_pt, comp_pt) {
+                    (Some((bx, by)), Some((cx, cy))) => (bx - cx, by - cy),
+                    _ => (0.0, 0.0),
+                }
+            }
+        };
+        let transform = Transform {
+            xx: linear.xx,
+            xy: linear.xy,
+            yx: linear.yx,
+            yy: linear.yy,
+            dx,
+            dy,
+        };
+        points.extend(
+            child_points
+                .into_iter()
+                .map(|(px, py)| apply_affine(transform, px, py)),
+        );
+    }
+    points
+}
+
+fn collect_glyf_points(
+    gid: GlyphId,
+    loca: &Loca<'_>,
+    glyf: &Glyf<'_>,
+    visited: &mut BTreeSet<u32>,
+) -> Vec<(f64, f64)> {
+    if !visited.insert(gid.to_u32()) {
+        return Vec::new();
+    }
+    let result = match loca.get_glyf(gid, glyf) {
+        Ok(Some(GlyfGlyph::Simple(simple))) => {
+            let count = simple.num_points();
+            let mut raw_points = vec![RawPoint::<i32>::default(); count];
+            let mut flags = vec![PointFlags::default(); count];
+            if simple.read_points_fast(&mut raw_points, &mut flags).is_ok() {
+                raw_points
+                    .into_iter()
+                    .map(|pt| (f64::from(pt.x), f64::from(pt.y)))
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        }
+        Ok(Some(GlyfGlyph::Composite(composite))) => {
+            let mut points = Vec::new();
+            for component in composite.components() {
+                let linear = component_transform(&component);
+                let child_points = collect_glyf_points(component.glyph, loca, glyf, visited);
+                let (dx, dy) = match component.anchor {
+                    GlyfAnchor::Offset { x, y } => {
+                        let mut tx = f64::from(x);
+                        let mut ty = f64::from(y);
+                        if component
+                            .flags
+                            .contains(CompositeGlyphFlags::SCALED_COMPONENT_OFFSET)
+                            && !component
+                                .flags
+                                .contains(CompositeGlyphFlags::UNSCALED_COMPONENT_OFFSET)
+                        {
+                            tx *= approximate_hypot(linear.xx, linear.xy);
+                            ty *= approximate_hypot(linear.yy, linear.yx);
+                        }
+                        (tx, ty)
+                    }
+                    GlyfAnchor::Point {
+                        base: base_pt_idx,
+                        component: comp_pt_idx,
+                    } => {
+                        let base_pt = points.get(base_pt_idx as usize).copied();
+                        let comp_pt = child_points
+                            .get(comp_pt_idx as usize)
+                            .copied()
+                            .map(|(px, py)| apply_linear(linear, px, py));
+                        match (base_pt, comp_pt) {
+                            (Some((bx, by)), Some((cx, cy))) => (bx - cx, by - cy),
+                            _ => (0.0, 0.0),
+                        }
+                    }
+                };
+                let transform = Transform {
+                    xx: linear.xx,
+                    xy: linear.xy,
+                    yx: linear.yx,
+                    yy: linear.yy,
+                    dx,
+                    dy,
+                };
+                points.extend(
+                    child_points
+                        .into_iter()
+                        .map(|(px, py)| apply_affine(transform, px, py)),
+                );
+            }
+            points
+        }
+        _ => Vec::new(),
+    };
+    visited.remove(&gid.to_u32());
+    result
+}
+
+fn apply_linear(transform: Transform, x: f64, y: f64) -> (f64, f64) {
+    (
+        transform.xx * x + transform.xy * y,
+        transform.yx * x + transform.yy * y,
+    )
+}
+
+fn apply_affine(transform: Transform, x: f64, y: f64) -> (f64, f64) {
+    (
+        transform.xx * x + transform.xy * y + transform.dx,
+        transform.yx * x + transform.yy * y + transform.dy,
+    )
 }
 
 #[cfg(test)]

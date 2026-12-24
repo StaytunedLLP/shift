@@ -1,4 +1,5 @@
 import { Channel, domPortTransport, type Transport } from "@shared/workspace/channel";
+import type { CompiledFontInspectionPayload } from "@shared/workspace/compiledImport";
 import { PortByteStream } from "@shared/workspace/PortByteStream";
 import type {
   FontSessionMode,
@@ -147,6 +148,14 @@ export class FontSessionClient {
     await this.connect();
 
     return this.#workspace().sourceBinary();
+  }
+
+  /** Inspects a compiled font file by content without creating or mutating a workspace. */
+  async inspectCompiledFont(path: string): Promise<CompiledFontInspectionPayload> {
+    await this.connect();
+
+    const json = await this.#workspace().inspectCompiledFont(path);
+    return JSON.parse(json) as CompiledFontInspectionPayload;
   }
 
   /**

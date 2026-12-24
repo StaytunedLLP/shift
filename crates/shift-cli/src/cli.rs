@@ -586,8 +586,21 @@ pub(crate) struct ImportArgs {
     pub source: PathBuf,
 
     /// Path for the new .shift document; refuses to overwrite an existing file.
-    #[arg(short, long, value_hint = ValueHint::FilePath)]
-    pub output: PathBuf,
+    #[arg(short, long, value_hint = ValueHint::FilePath, required_unless_present = "inspect")]
+    pub output: Option<PathBuf>,
+
+    /// Inspect a compiled font's format, compatibility, diagnostics, and planned
+    /// corrections without creating a .shift document.
+    #[arg(long)]
+    pub inspect: bool,
+
+    /// Explicitly apply one or more planned correction IDs during compiled font import.
+    #[arg(long = "apply-correction", value_name = "ID")]
+    pub apply_corrections: Vec<String>,
+
+    /// Explicitly apply all SafeNormalization corrections during compiled font import.
+    #[arg(long)]
+    pub apply_safe_corrections: bool,
 
     /// Emit a structured result for scripts and agents.
     #[arg(long)]

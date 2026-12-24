@@ -70,6 +70,8 @@ export type RendererToMain = {
    */
   "session.connect": () => void;
   "session.ready": () => void;
+  /** Converts an open compiled-font preview into an editable .shift document with explicit corrections. */
+  "session.importCompiledPreview": (selectedCorrectionIds: readonly string[]) => void;
   "window.reopenDocument": () => void;
   /** Reports that the sender's first meaningful content is rendered, so main can show it. */
   "window.ready": () => void;

@@ -14,7 +14,7 @@ Font format backends that convert between on-disk font files and the `Font` IR u
 
 **Architecture Invariant:** `FontReader` and `FontWriter` require `Send + Sync`. WHY: Backends are stored in `FontLoader` which lives inside the editor's shared state; they must be safe to use from multiple threads.
 
-**Architecture Invariant:** Eager reader/writer backends are stateless unit structs. `OpenTypeFont` retains compiled bytes, `UfoFont` and `DesignspaceFont` retain their indexed GLIF payloads, and `GlyphsFont` retains one upstream-parsed source. Paths are provenance and error context only after open. A `FontImport` is a separate exhaustive bounded conversion cursor; OpenType sources intentionally expose no `FontImporter` capability. WHY: preview sessions must remain coherent and readable after the original path changes or disappears.
+**Architecture Invariant:** Eager reader/writer backends are stateless unit structs. `OpenTypeFont` retains compiled bytes, `UfoFont` and `DesignspaceFont` retain their indexed GLIF payloads, and `GlyphsFont` retains one upstream-parsed source. Paths are provenance and error context only after open. A `FontImport` is a separate exhaustive bounded conversion cursor; static editable `OpenTypeFont` handles expose `FontImporter` while variable OpenType sources remain view-only (`OpenedFont::importer()` returns `None`). WHY: preview sessions must remain coherent and readable after the original path changes or disappears, while static TTF/OTF fonts can be converted into editable `.shift` documents without pretending variable binaries are editable yet.
 
 **Architecture Invariant:** `FontImport::report` describes valid source concepts whose semantics Shift converts, approximates, or omits. Malformed values and parser failures remain errors and never become import losses. WHY: authoring-fidelity limits such as Glyphs bracket layers must be visible without confusing unsupported source semantics with bad data.
 
@@ -67,12 +67,14 @@ src/
     atlas.rs          -- Slug retained-page aliases, validation, and source errors
   formats/
     opentype/
-      source.rs       -- retained TTF/OTF bytes and GID access
+      source.rs       -- retained TTF/OTF bytes, content-based format detection, and GID access
+      inspect.rs      -- content-based compiled font inspection, compatibility report, glyf component analysis, and typed diagnostics
+      corrections.rs  -- explicit opt-in post-import auto-correction planner, intent builder, and audit trail
       variable.rs     -- glyf/gvar variation extraction
       geometry.rs     -- direct curves, IUP deltas, and flattened components
       metrics.rs      -- HVAR or phantom-point advance contributions
       inputs.rs       -- direct streaming into retained::PageCompiler
-      reader.rs       -- maxp-complete authored conversion stream
+      reader.rs       -- maxp-complete authored conversion stream (glyf components, vmtx, legacy kern)
     ufo/              -- retained UFO source plus eager reader and atomic writer
     designspace/      -- retained Designspace source, mappings, reader, and writer
     glyphs/           -- retained Glyphs source, conversion stream, fidelity report, and reader
@@ -83,7 +85,7 @@ src/
 ## Key Types
 
 - `FontSource` -- immutable directory plus lazy `glyph(GlyphIndex) -> ProjectedGlyph` acquisition, implemented by every retained source handle
-- `FontImporter` -- optional authored-conversion capability implemented by GLIF and Glyphs handles, but not binary handles
+- `FontImporter` -- optional authored-conversion capability implemented by GLIF, Glyphs, and static editable OpenType handles (variable OpenType handles remain view-only)
 - `OpenedFont` -- dispatched `OpenType`, `Ufo`, `Designspace`, or `Glyphs` retained handle returned by `FontLoader::open_source`
 - `FontDirectory` / `GlyphIndex` -- source-local immutable directory built by `FontDirectory::from_font`, with private fields, read-only accessors, and backend-local addressing
 - `GlyphProjection` -- one fallback shape, optional normalized deltas, and exact-source topology exceptions
