@@ -280,6 +280,11 @@ mod tests {
         let open_type = loader
             .open_source(&fixtures::font("mutatorsans/MutatorSans.ttf"))
             .unwrap();
+        let variable_open_type = loader
+            .open_source(&fixtures::repository_root().join(
+                "apps/desktop/src/renderer/src/assets/fonts/HostGrotesk-VariableFont_wght.ttf",
+            ))
+            .unwrap();
         let ufo = loader
             .open_source(&fixtures::font("mutatorsans/MutatorSansLightCondensed.ufo"))
             .unwrap();
@@ -288,7 +293,17 @@ mod tests {
             .unwrap();
 
         assert!(matches!(&open_type, OpenedFont::OpenType(_)));
-        assert!(open_type.importer().is_none());
+        let mut ot_import = open_type.importer().unwrap().begin_import().unwrap();
+        assert!(ot_import.glyph_count() > 0);
+        assert_eq!(
+            ot_import
+                .next_batch(ImportBatchLimit::new(1, 1))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(matches!(&variable_open_type, OpenedFont::OpenType(_)));
+        assert!(variable_open_type.importer().is_none());
         assert!(matches!(&ufo, OpenedFont::Ufo(_)));
         let mut ufo_import = ufo.importer().unwrap().begin_import().unwrap();
         assert!(ufo_import.glyph_count() > 0);

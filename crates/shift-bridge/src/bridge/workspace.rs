@@ -78,6 +78,19 @@ pub(crate) trait NativeWorkspace {
     store_path: String,
   ) -> Result<(), NativeWorkspaceError>;
 
+  /// Applies explicitly selected compiled-font import corrections in one
+  /// atomic, undoable workspace transaction and returns the JSON audit trail.
+  ///
+  /// # Errors
+  ///
+  /// Fails when no workspace is open, `source_path` cannot be inspected, or an
+  /// intent fails to apply.
+  fn apply_compiled_import_corrections(
+    &mut self,
+    source_path: String,
+    selected_ids: Vec<String>,
+  ) -> Result<String, NativeWorkspaceError>;
+
   /// Reopens the working store at `store_path`, as left by an earlier session.
   ///
   /// # Errors
@@ -481,6 +494,23 @@ impl NativeWorkspace for Bridge {
     self.retained_source = None;
     self.reset_versions();
     Ok(())
+  }
+
+  fn apply_compiled_import_corrections(
+    &mut self,
+    source_path: String,
+    selected_ids: Vec<String>,
+  ) -> Result<String, NativeWorkspaceError> {
+    let inspection = shift_backends::inspect_compiled_font(std::path::Path::new(&source_path))
+      .map_err(|error| NativeWorkspaceError::Failed {
+        detail: format!("failed to inspect {source_path}: {error}"),
+      })?;
+    let audit = self
+      .workspace_mut()?
+      .apply_compiled_import_corrections(&inspection, &selected_ids)?;
+    serde_json::to_string(&audit).map_err(|error| NativeWorkspaceError::Failed {
+      detail: format!("failed to serialize correction audit trail: {error}"),
+    })
   }
 
   fn resume_workspace(&mut self, store_path: String) -> Result<(), NativeWorkspaceError> {

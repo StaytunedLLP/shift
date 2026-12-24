@@ -726,6 +726,13 @@ export class App {
 
       window.present();
     });
+    ipc.handle(ipcMain, "session.importCompiledPreview", async (event, selectedCorrectionIds) => {
+      const session = this.#fontSessionForSender(event.sender, "session.importCompiledPreview");
+      const window = this.#requireWindowForWebContents(event.sender);
+      if (session.mode !== "preview") return;
+
+      await this.#savePreviewAsDocument(window, session, selectedCorrectionIds);
+    });
   }
 
   #requireCommandLineTool(): CommandLineTool {
@@ -874,7 +881,11 @@ export class App {
     };
   }
 
-  async #savePreviewAsDocument(window: Window, preview: FontSessionHost): Promise<void> {
+  async #savePreviewAsDocument(
+    window: Window,
+    preview: FontSessionHost,
+    selectedCorrectionIds?: readonly string[],
+  ): Promise<void> {
     const existing = this.#previewConversions.get(preview.sessionId);
     if (existing) return existing;
 
@@ -888,7 +899,11 @@ export class App {
         const documentPath = await this.#nativeDialogs.saveShiftDocument(window, suggestedPath);
         if (!documentPath) return;
 
-        const authored = await this.#workspaces.createDocumentFromPreview(sourcePath, documentPath);
+        const authored = await this.#workspaces.createDocumentFromPreview(
+          sourcePath,
+          documentPath,
+          selectedCorrectionIds,
+        );
         if (this.#workspaces.getForBrowserWindow(window.window) !== preview) {
           this.#endSession(authored);
           return;

@@ -34,6 +34,7 @@ const shiftHost: ShiftHost = {
     mode: invoke(ipcRenderer, "session.mode"),
     connect: invoke(ipcRenderer, "session.connect"),
     ready: invoke(ipcRenderer, "session.ready"),
+    importCompiledPreview: invoke(ipcRenderer, "session.importCompiledPreview"),
   },
   window: {
     reopenDocument: invoke(ipcRenderer, "window.reopenDocument"),

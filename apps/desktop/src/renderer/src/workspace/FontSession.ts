@@ -55,6 +55,7 @@ export function createPreviewFontSession(
     mode: "preview",
     canConvert: isConvertiblePreviewPath(sourcePath ?? ""),
     sourcePath,
+    inspectCompiledFont: sourcePath ? () => client.inspectCompiledFont(sourcePath) : null,
     catalog,
     workspace: null,
     font,

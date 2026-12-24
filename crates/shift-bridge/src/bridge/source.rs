@@ -72,6 +72,15 @@ pub(crate) trait NativeSource {
     glyph_ids: Vec<GlyphId>,
     location: Location,
   ) -> Result<Vec<GlyphPreview>, NativeSourceError>;
+
+  /// Inspects a compiled font file (`ttf`, `otf`, `ttc`, `otc`, `woff`, `woff2`)
+  /// by content without opening a workspace, returning a JSON payload with its
+  /// compatibility report, diagnostics, and planned auto-corrections.
+  ///
+  /// # Errors
+  ///
+  /// Fails when the file cannot be read or the report cannot be serialized.
+  fn inspect_compiled_font(&self, path: String) -> Result<String, NativeSourceError>;
 }
 
 /// Why a [`NativeSource`] request failed. Every variant carries the Rust error's
@@ -153,5 +162,34 @@ impl NativeSource for Bridge {
         .retained_source()?
         .glyph_previews(&glyph_ids, &location)?,
     )
+  }
+
+  fn inspect_compiled_font(&self, path: String) -> Result<String, NativeSourceError> {
+    use shift_backends::{
+      FontImporter, OpenTypeFont, inspect_compiled_font, plan_compiled_import_corrections,
+    };
+
+    let path_ref = Path::new(&path);
+    let inspection =
+      inspect_compiled_font(path_ref).map_err(|error| NativeSourceError::Failed {
+        detail: format!("failed to inspect {}: {error}", path_ref.display()),
+      })?;
+    let planned_corrections = if inspection.can_import_editable {
+      OpenTypeFont::open(path_ref)
+        .ok()
+        .and_then(|ot| ot.begin_import().ok())
+        .and_then(|import| import.collect_font().ok())
+        .map(|font| plan_compiled_import_corrections(&font, &inspection))
+        .unwrap_or_default()
+    } else {
+      Vec::new()
+    };
+    let payload = serde_json::json!({
+      "inspection": inspection,
+      "plannedCorrections": planned_corrections,
+    });
+    serde_json::to_string(&payload).map_err(|error| NativeSourceError::Failed {
+      detail: format!("failed to serialize compiled font inspection: {error}"),
+    })
   }
 }

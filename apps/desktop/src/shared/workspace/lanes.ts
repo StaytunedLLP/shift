@@ -187,7 +187,11 @@ export interface WorkspaceShell {
    * @returns The document state, bound to `documentPath`.
    * @throws {Error} when a preview or document is already open, or the import or save fails.
    */
-  createFromSource(sourcePath: string, documentPath: string): Promise<WorkspaceDocumentState>;
+  createFromSource(
+    sourcePath: string,
+    documentPath: string,
+    selectedCorrectionIds?: readonly string[],
+  ): Promise<WorkspaceDocumentState>;
 
   /**
    * Reads a `.shift` document's identity without opening it.
@@ -347,6 +351,9 @@ export interface WorkspaceSync {
    * @throws {Error} when no preview is open, or it is of an authored source.
    */
   sourceBinary(): Promise<Uint8Array>;
+
+  /** Inspects a compiled font file by content without mutating or creating a workspace. */
+  inspectCompiledFont(path: string): Promise<string>;
 
   /**
    * Reads one retained, location-independent glyph of a compiled font's preview
@@ -564,6 +571,7 @@ export const workspaceSyncMethods: LaneMethods<WorkspaceSync> = {
   sourceSnapshot: true,
   sourceHeader: true,
   sourceBinary: true,
+  inspectCompiledFont: true,
   sourceGlyph: true,
   sourceGlyphPreviews: true,
   prepareSourceAtlasPage: true,

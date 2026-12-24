@@ -1,3 +1,4 @@
+import type { CompiledFontInspectionPayload } from "@shared/workspace/compiledImport";
 import type { Editor } from "@shift/editor";
 import type { Font } from "@shift/editor/model";
 import type { GlyphCatalog } from "@/lib/catalog/GlyphCatalog";
@@ -31,6 +32,8 @@ export interface PreviewFontSession extends FontSessionBase {
   readonly canConvert: boolean;
   /** The previewed file, such as a .ttf or .ufo, or null when it has no path. */
   readonly sourcePath: string | null;
+  /** Runs content-based compiled font inspection for the previewed file, when available. */
+  readonly inspectCompiledFont?: (() => Promise<CompiledFontInspectionPayload>) | null;
   readonly workspace: null;
 }
 

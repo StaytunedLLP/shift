@@ -64,6 +64,7 @@ export interface ShiftHost {
      */
     connect: () => Promise<void>;
     ready: () => Promise<void>;
+    importCompiledPreview: (selectedCorrectionIds: readonly string[]) => Promise<void>;
   };
   /** Controls and observes the main-owned application update flow. */
   update: {

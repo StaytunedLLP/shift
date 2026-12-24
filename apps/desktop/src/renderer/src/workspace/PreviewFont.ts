@@ -6,7 +6,7 @@ import { Font, FontStore, loadEngine, SessionEngine } from "@shift/editor/model"
 import { locationFromDesignAxisLocation } from "@shift/editor/variation";
 import type { GlyphReader } from "@shift/editor/types";
 import type { LayerReaderHost } from "@shared/host/ShiftHost";
-import { isConvertiblePreviewPath } from "@shared/workspace/previewConversion";
+import { isAuthoredPreviewPath } from "@shared/workspace/previewConversion";
 import type { FontSessionClient } from "@/lib/workspace/FontSessionClient";
 import { registerBuiltInTools } from "@/lib/tools/tools";
 
@@ -53,7 +53,7 @@ export async function openPreviewFont(options: PreviewFontOptions): Promise<Prev
   const source = client.sourceCell.peek();
   if (!source) throw new Error("font source connected without a snapshot");
 
-  if (!isConvertiblePreviewPath(source.canonicalPath)) {
+  if (!isAuthoredPreviewPath(source.canonicalPath)) {
     const [header, binary] = await Promise.all([client.sourceHeader(), client.sourceBinary()]);
     const engine = await SessionEngine.open({ kind: "compiled", header, binary });
     return previewFont(
