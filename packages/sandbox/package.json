@@ -30,6 +30,6 @@
     "@types/node": "^25.3.0",
     "oxlint": "^1.85.0",
     "typescript": "^5.5.4",
-    "vitest": "^4.1.10"
+    "vitest": "^4.1.11"
   }
 }

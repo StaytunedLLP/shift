@@ -33,7 +33,7 @@
     "@napi-rs/cross-toolchain": "1.0.3",
     "@shift/pack": "workspace:*",
     "@shift/wasm": "workspace:*",
-    "vitest": "^4.1.10"
+    "vitest": "^4.1.11"
   },
   "engines": {
     "node": ">= 10"
